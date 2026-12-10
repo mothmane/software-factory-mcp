@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "software-factory": {
+      "type": "http",
+      "url": "http://localhost:8080/mcp",
+      "oauth": {
+        "clientId": "claude-code",
+        "callbackPort": 8765
+      }
+    }
+  }
+}

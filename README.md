@@ -2,55 +2,81 @@
 
 An MCP (Model Context Protocol) server that acts as an architecture copilot for microservice ecosystems. It exposes tools, resources, and prompts so an AI agent can navigate and reason about your service catalogue.
 
-## Build
+The server is protected by **OAuth2 / JWT** — every MCP client must present a valid Bearer token issued by the Keycloak instance.
 
-```bash
-./gradlew bootJar
-```
+## Running locally
 
-The jar is produced at `build/libs/software-factory-mcp-0.0.1-SNAPSHOT.jar`.
-
-## Transport
-
-The server uses **HTTP/SSE** transport. Start it as a regular Spring Boot application and connect MCP clients to it over HTTP.
+The server uses Spring Boot Docker Compose: **Keycloak starts automatically** when you run the application. Docker must be running.
 
 ```bash
 ./gradlew bootRun
 ```
 
-The server listens on `http://localhost:8080` by default. The MCP endpoint is at `/mcp`.
+On first start, Keycloak (`http://localhost:8180`) boots with an empty `software-factory` realm. Configure users and roles via the admin console at `http://localhost:8180/admin` (admin / admin), or import the realm programmatically.
 
-## Connecting to Claude Desktop
+The MCP server listens on `http://localhost:8080/mcp`.
 
-Add the server to `~/Library/Application Support/Claude/claude_desktop_config.json`:
+## Authentication
 
-```json
-{
-  "mcpServers": {
-    "software-factory": {
-      "type": "http",
-      "url": "http://localhost:8080/mcp"
-    }
-  }
-}
+All endpoints require a valid JWT issued by Keycloak.
+
+**Realm:** `software-factory`  
+**Issuer:** `http://localhost:8180/realms/software-factory`
+
+### Obtain a token (password grant)
+
+```bash
+curl -s -X POST http://localhost:8180/realms/software-factory/protocol/openid-connect/token \
+  -d "grant_type=password&client_id=mcp-test-client&username=cto&password=cto" \
+  | jq -r '.access_token'
 ```
 
-Restart Claude Desktop. The tools, resources, and prompts will appear automatically.
+### Roles
+
+| Role  | Description          |
+|-------|----------------------|
+| `cto` | Chief Technology Officer |
+| `tl`  | Tech Lead            |
+
+Roles are extracted from the `realm_access.roles` JWT claim and mapped to Spring Security authorities (`ROLE_CTO`, `ROLE_TL`).
 
 ## Connecting to Claude Code (CLI)
 
 ```bash
 claude mcp add --transport http software-factory http://localhost:8080/mcp
+claude mcp auth software-factory   # triggers the browser OAuth2 flow
 ```
 
-Or edit `~/.claude/settings.json` manually:
+Or add manually to `~/.claude/settings.json`:
 
 ```json
 {
   "mcpServers": {
     "software-factory": {
       "type": "http",
-      "url": "http://localhost:8080/mcp"
+      "url": "http://localhost:8080/mcp",
+      "auth": {
+        "type": "oauth2",
+        "scopes": ["openid"]
+      }
+    }
+  }
+}
+```
+
+## Connecting to Claude Desktop
+
+Add to `~/Library/Application Support/Claude/claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "software-factory": {
+      "type": "http",
+      "url": "http://localhost:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer <your-token>"
+      }
     }
   }
 }
@@ -58,209 +84,136 @@ Or edit `~/.claude/settings.json` manually:
 
 ## Testing with MCP Inspector
 
-[MCP Inspector](https://github.com/modelcontextprotocol/inspector) is a visual tool to explore and invoke your MCP server without an AI client. No Node.js installation required — just use `npx`.
-
-### Launch
-
-Start the server first, then open the inspector pointing at the SSE endpoint:
+Launch the inspector and connect to the server with a Bearer token in the Authorization header.
 
 ```bash
 ./gradlew bootRun
 npx @modelcontextprotocol/inspector
 ```
 
-Connect to `http://localhost:8080/mcp` in the inspector UI (default: `http://localhost:5173`).
+Connect to `http://localhost:8080/mcp`. When prompted for headers, add:
 
-### What you can do
-
-- **Tools tab** — browse all registered tools, fill in parameters via a form, and invoke them directly
-- **Resources tab** — list and read exposed resources (e.g. README for a service)
-- **Prompts tab** — browse and invoke registered prompts with their arguments
+```
+Authorization: Bearer <token from the curl command above>
+```
 
 ### Try it
 
-1. Start the server: `./gradlew bootRun`
-2. Run the inspector and connect to `http://localhost:8080/mcp`
-3. **Tools tab** → select `list_services`, leave all fields empty, click **Run**
-4. **Tools tab** → select `get_service`, set `serviceId` to `payment-service`, click **Run**
-5. **Resources tab** → select `service://payment-service/readme`, click **Read**
-6. **Prompts tab** → select `service-overview`, set `serviceId` to `payment-service`, click **Run**
+1. **Tools tab** → `list_services`, leave filters empty → returns all 8 services
+2. **Tools tab** → `get_service`, `serviceId = payment-service`
+3. **Resources tab** → `service://payment-service/readme`
+4. **Prompts tab** → `service-overview`, `serviceId = payment-service`
+
+## Running tests
+
+Tests use **Testcontainers** — no manual Docker Compose setup needed. Testcontainers pulls and starts Keycloak automatically, configures the realm programmatically, then tears it down after the suite.
+
+```bash
+./gradlew test
+```
+
+Requirements: Docker must be running. The first run pulls `quay.io/keycloak/keycloak:26.0` (~500 MB); subsequent runs use the cached image.
+
+### What the tests cover
+
+| Scope | Tests |
+|---|---|
+| Authentication | Unauthenticated request is rejected; `tl` user can connect |
+| Tools | `list_services` with and without filters; `get_service`, `find_owner`, `get_openapi` — happy and error paths |
+| Resources | `listResourceTemplates`; `readResource` happy path; unknown service |
+| Prompts | `listPrompts`; all four prompts return a valid MCP user message |
+
+### How the test setup works
+
+```
+@Container static KeycloakContainer  ← Testcontainers starts Keycloak
+@DynamicPropertySource               ← injects the random Keycloak port into jwk-set-uri
+@BeforeAll static setUpKeycloak()    ← creates realm, roles, client, users via admin client
+@BeforeEach connect()                ← fetches a Bearer token and opens an MCP session
+```
 
 ## Tools
 
-Tools are split by responsibility under `mcp/tools/`.
-
-### `list_services` — `ServiceTools`
+### `list_services`
 
 Lists services with optional filters.
 
-| Parameter      | Type   | Required | Description |
-|----------------|--------|----------|-------------|
-| `stackName`    | string | no       | Technology name, e.g. `Java`, `Spring Boot`, `Angular` |
-| `stackVersion` | string | no       | Technology version, e.g. `24`, `3.4.0`. Only used with `stackName` |
-| `team`         | string | no       | Team name, e.g. `commerce`, `platform`, `identity` |
-| `status`       | string | no       | `stable` or `beta` |
+| Parameter      | Required | Description |
+|----------------|----------|-------------|
+| `stackName`    | no       | Technology name, e.g. `Java`, `Spring Boot`, `Angular` |
+| `stackVersion` | no       | Technology version, e.g. `24`, `3.4.0`. Only used with `stackName` |
+| `team`         | no       | Team name, e.g. `commerce`, `platform`, `identity` |
+| `status`       | no       | `stable` or `beta` |
 
-**Examples:**
-- "List all services" → no filters
-- "Which services run on Java 24?" → `stackName=Java`, `stackVersion=24`
-- "Show me all beta services" → `status=beta`
-- "What does the commerce team own?" → `team=commerce`
-
----
-
-### `get_service` — `ServiceTools`
+### `get_service`
 
 Returns full details of a service by ID.
 
-| Parameter   | Type   | Required | Description |
-|-------------|--------|----------|-------------|
-| `serviceId` | string | yes      | e.g. `payment-service`, `order-service` |
+| Parameter   | Required | Description |
+|-------------|----------|-------------|
+| `serviceId` | yes      | e.g. `payment-service` |
 
----
-
-### `find_owner` — `OwnershipTools`
+### `find_owner`
 
 Resolves the responsible team and contact from a service ID or an API path.
 
-| Parameter            | Type   | Required | Description |
-|----------------------|--------|----------|-------------|
-| `serviceIdOrApiPath` | string | yes      | Service ID (e.g. `payment-service`) or API path (e.g. `/payments/v1/charges`) |
+| Parameter            | Required | Description |
+|----------------------|----------|-------------|
+| `serviceIdOrApiPath` | yes      | e.g. `payment-service` or `/payments/v1/charges` |
 
-**Examples:**
-- `payment-service` → alice.martin@acme.com, payments team
-- `/payments/v1/charges` → resolved by path prefix to the same owner
+### `get_openapi`
 
----
+Returns the OpenAPI contract (YAML) for a service. Available for: `payment-service`, `order-service`, `user-service`.
 
-### `get_openapi` — `ContractTools`
-
-Returns the OpenAPI contract (YAML) for a service.
-
-| Parameter   | Type   | Required | Description |
-|-------------|--------|----------|-------------|
-| `serviceId` | string | yes      | e.g. `payment-service`, `order-service` |
-| `version`   | string | no       | e.g. `2.3.1`. Defaults to the current version |
-
-OpenAPI specs are available for: `payment-service`, `order-service`, `user-service`.
-
----
+| Parameter   | Required | Description |
+|-------------|----------|-------------|
+| `serviceId` | yes      | e.g. `payment-service` |
+| `version`   | no       | Defaults to the current version |
 
 ## Resources
 
-Resources are defined using `@McpResource` annotations under `mcp/resources/`.
-
 ### `service://{id}/readme`
 
-Returns the README for a service in Markdown format.
-
-| Variable | Description |
-|----------|-------------|
-| `{id}`   | Service ID, e.g. `payment-service`, `order-service` |
-
-**Examples:**
-- `service://payment-service/readme`
-- `service://order-service/readme`
-- `service://api-gateway/readme`
-
-Each README covers: responsibilities, endpoints, event contracts, dependencies, and on-call contact.
-
----
+Returns the README for a service in Markdown format. Covers responsibilities, endpoints, event contracts, dependencies, and on-call contact.
 
 ## Prompts
 
-Prompts are pre-built templates defined under `mcp/prompts/`. They embed live catalog data into a ready-to-use message, so the AI has full context without manual tool chaining.
-
-### `service-overview`
-
-Full picture of a single service: owner, tech stack, API surface, dependencies, and on-call contact.
-
-| Argument    | Required | Description |
-|-------------|----------|-------------|
-| `serviceId` | yes      | e.g. `payment-service` |
-
-Embeds: service metadata + OpenAPI spec + README.
-
----
-
-### `migration-plan`
-
-Lists all services on a given stack and drafts a migration plan to reach the target version, grouped by team with suggested order and risks.
-
-| Argument        | Required | Description |
-|-----------------|----------|-------------|
-| `stackName`     | yes      | e.g. `Spring Boot` |
-| `targetVersion` | yes      | e.g. `4.0.0` |
-
-Embeds: filtered service list with current versions per team.
-
----
-
-### `onboarding`
-
-Platform map for new engineers: all services, teams, stacks, data flows, and event contracts — with a friendly entry-point summary.
-
-| Argument | Required | Description |
-|----------|----------|-------------|
-| _(none)_ | —        | No arguments needed |
-
-Embeds: full service catalog + all READMEs.
-
----
-
-### `impact-analysis`
-
-Identifies all services directly or indirectly impacted if a given service goes down, and suggests mitigations.
-
-| Argument    | Required | Description |
-|-------------|----------|-------------|
-| `serviceId` | yes      | e.g. `payment-service` |
-
-Embeds: all READMEs for cross-referencing dependency chains.
-
----
+| Prompt | Arguments | Description |
+|--------|-----------|-------------|
+| `service-overview` | `serviceId` | Full picture: owner, stack, API surface, dependencies, on-call |
+| `migration-plan` | `stackName`, `targetVersion` | Services on a stack grouped by team with migration order and risks |
+| `onboarding` | _(none)_ | Platform map for new engineers with a recommended exploration path |
+| `impact-analysis` | `serviceId` | Blast radius if a service goes down, with mitigation strategies |
 
 ## Mock catalogue
 
-The server ships with 8 fictional services:
-
-| ID                     | Team      | Key stack                                          | Version | Status |
-|------------------------|-----------|----------------------------------------------------|---------|--------|
-| `payment-service`      | payments  | Java 24, Spring Boot 3.4, PostgreSQL 16            | 2.3.1   | stable |
-| `order-service`        | commerce  | Java 24, Spring Boot 3.4, Kafka 3.7                | 1.8.0   | stable |
-| `inventory-service`    | commerce  | Java 21, Spring Boot 3.1, MongoDB 7                | 1.2.0   | stable |
-| `notification-service` | platform  | Node.js 22, Express 4.19                           | 3.1.0   | stable |
-| `user-service`         | identity  | Java 24, Spring Boot 3.4, Keycloak 24              | 2.0.0   | stable |
-| `api-gateway`          | platform  | Java 24, Spring Boot 3.4, Spring Cloud Gateway 4.1 | 1.5.0   | stable |
-| `front-office`         | commerce  | Angular 19, TypeScript 5.4, Node.js 22             | 4.2.0   | stable |
-| `analytics-service`    | data      | Python 3.12, FastAPI 0.111, Pandas 2.2             | 0.9.0   | beta   |
+| ID | Team | Key stack | Version | Status |
+|----|------|-----------|---------|--------|
+| `payment-service` | payments | Java 24, Spring Boot 3.4, PostgreSQL 16 | 2.3.1 | stable |
+| `order-service` | commerce | Java 24, Spring Boot 3.4, Kafka 3.7 | 1.8.0 | stable |
+| `inventory-service` | commerce | Java 21, Spring Boot 3.1, MongoDB 7 | 1.2.0 | stable |
+| `notification-service` | platform | Node.js 22, Express 4.19 | 3.1.0 | stable |
+| `user-service` | identity | Java 24, Spring Boot 3.4, Keycloak 24 | 2.0.0 | stable |
+| `api-gateway` | platform | Java 24, Spring Boot 3.4, Spring Cloud Gateway 4.1 | 1.5.0 | stable |
+| `front-office` | commerce | Angular 19, TypeScript 5.4, Node.js 22 | 4.2.0 | stable |
+| `analytics-service` | data | Python 3.12, FastAPI 0.111, Pandas 2.2 | 0.9.0 | beta |
 
 ## Project structure
 
 ```
 src/main/java/com/othmane/sfmcp/
-├── catalog/                        # Domain layer — split by subdomain
-│   ├── service/
-│   │   ├── Technology.java
-│   │   ├── Service.java
-│   │   └── ServiceRepository.java
-│   ├── contract/
-│   │   ├── OpenApiSpec.java
-│   │   └── OpenApiRepository.java
-│   ├── ownership/
-│   │   └── Owner.java
-│   └── readme/
-│       ├── Readme.java
-│       └── ReadmeRepository.java
+├── catalog/                        # Domain layer
+│   ├── service/                    — Service, Technology, ServiceRepository
+│   ├── contract/                   — OpenApiSpec, OpenApiRepository
+│   ├── ownership/                  — Owner
+│   └── readme/                     — Readme, ReadmeRepository
 ├── mcp/
-│   ├── tools/                      # MCP tools (@Tool)
-│   │   ├── ServiceTools.java       — list_services, get_service
-│   │   ├── OwnershipTools.java     — find_owner
-│   │   └── ContractTools.java      — get_openapi
-│   ├── resources/                  # MCP resources (@McpResource)
-│   │   └── ReadmeResource.java     — service://{id}/readme
-│   └── prompts/                    # MCP prompts (@McpPrompt)
-│       └── CatalogPrompts.java     — service-overview, migration-plan, onboarding, impact-analysis
+│   ├── tools/                      # @Tool — list_services, get_service, find_owner, get_openapi
+│   ├── resources/                  # @McpResource — service://{id}/readme
+│   └── prompts/                    # @McpPrompt — service-overview, migration-plan, onboarding, impact-analysis
 └── config/
-    └── McpConfig.java              # Registers all tool classes
+    ├── McpConfig.java              — registers tool callbacks
+    └── SecurityConfig.java         — WebFlux OAuth2 resource server, Keycloak role mapping
+
+docker-compose.yml                  — Keycloak (local dev, started by Spring Boot automatically)
 ```

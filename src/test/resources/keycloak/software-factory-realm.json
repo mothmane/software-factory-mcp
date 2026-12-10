@@ -1,0 +1,59 @@
+{
+  "realm": "software-factory",
+  "enabled": true,
+  "sslRequired": "none",
+  "roles": {
+    "realm": [
+      { "name": "cto" },
+      { "name": "tl" }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "mcp-test-client",
+      "enabled": true,
+      "publicClient": true,
+      "directAccessGrantsEnabled": true,
+      "standardFlowEnabled": false
+    },
+    {
+      "clientId": "mcp-inspector",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "redirectUris": ["http://localhost:6274/oauth/callback", "http://127.0.0.1:6274/oauth/callback"],
+      "webOrigins": ["http://localhost:6274", "http://127.0.0.1:6274"]
+    },
+    {
+      "clientId": "claude-code",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": ["http://localhost:8765/callback", "http://127.0.0.1:8765/callback"],
+      "attributes": { "pkce.code.challenge.method": "S256" }
+    }
+  ],
+  "users": [
+    {
+      "username": "cto",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "cto@software-factory.local",
+      "firstName": "CTO",
+      "lastName": "User",
+      "realmRoles": ["cto"],
+      "credentials": [{ "type": "password", "value": "cto", "temporary": false }]
+    },
+    {
+      "username": "tl",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "tl@software-factory.local",
+      "firstName": "TL",
+      "lastName": "User",
+      "realmRoles": ["tl"],
+      "credentials": [{ "type": "password", "value": "tl", "temporary": false }]
+    }
+  ]
+}
